@@ -40,8 +40,9 @@ const T = (() => {
 
   let dpr = 1;
   function resize() {
-    dpr = Math.min(window.devicePixelRatio || 1, 2);
     T.W = window.innerWidth; T.H = window.innerHeight;
+    // cap the backing store at about 2.2 million pixels: grey boxes do not need retina, and a full-screen 5K canvas redrawn 60 times a second lags
+    dpr = Math.max(0.5, Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(2.2e6 / Math.max(1, T.W * T.H))));
     cv.width = Math.round(T.W * dpr); cv.height = Math.round(T.H * dpr);
     if (T.toy && T.toy.resize) T.toy.resize();
   }
@@ -94,7 +95,7 @@ const T = (() => {
   const sess = { start: Date.now(), secs: 0, lastInput: 0, counts: {} };
   T.count = (name, n = 1) => { sess.counts[name] = (sess.counts[name] || 0) + n; };
   function saveSess() { try { const all = JSON.parse(localStorage.getItem(KEY) || '[]'); if (!all.length || all[all.length - 1].start !== sess.start) all.push(sess); else all[all.length - 1] = sess; localStorage.setItem(KEY, JSON.stringify(all.slice(-40))); } catch (e) {} }
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') saveSess(); });
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { saveSess(); try { if (A.ctx && A.ctx.state === 'running') A.ctx.suspend(); } catch (e) {} } });
   window.addEventListener('pagehide', saveSess);
   T.stats = () => { let all = []; try { all = JSON.parse(localStorage.getItem(KEY) || '[]'); } catch (e) {} return all; };
 
@@ -126,14 +127,17 @@ const T = (() => {
 
   // ---- main loop ----
   let last = 0, started = false, frames = 0;
+  const P = T.prof = { n: 0, sum: 0, max: 0, gapSum: 0, gapMax: 0, slow: 0 }; let last0 = 0;
   function frame(ms) {
     const t = ms / 1000; T.dt = Math.min(1 / 30, last ? t - last : 1 / 60); last = t; T.now += T.dt; sess.secs = Math.round(T.now); frames++;
+    const p0 = performance.now(); if (last0) { const gap = p0 - last0; P.gapSum += gap; P.gapMax = Math.max(P.gapMax, gap); if (gap > 25) P.slow++; } last0 = p0;
     if (T.toy) { T.toy.update && T.toy.update(T.dt);
       cx.setTransform(dpr, 0, 0, dpr, 0, 0); cx.fillStyle = T.BG; cx.fillRect(0, 0, T.W, T.H);
       cx.save(); if (shakeAmt > 0.3) { cx.translate((Math.random() - 0.5) * shakeAmt, (Math.random() - 0.5) * shakeAmt); shakeAmt *= Math.pow(0.002, T.dt); } else shakeAmt = 0;
       T.toy.draw && T.toy.draw(cx); cx.restore();
       if (params.get('stats') === '1') { cx.fillStyle = '#000'; cx.font = '12px monospace'; const all = T.stats(); cx.fillText('now ' + sess.secs + 's ' + JSON.stringify(sess.counts), 8, 16);
         all.slice(-8).forEach((s, i) => cx.fillText(new Date(s.start).toLocaleString() + '  ' + s.secs + 's  ' + JSON.stringify(s.counts), 8, 34 + i * 16)); } }
+    { const ms = performance.now() - p0; P.n++; P.sum += ms; P.max = Math.max(P.max, ms); }
     if (frames % 300 === 0) saveSess();
     requestAnimationFrame(frame);
   }

@@ -1,0 +1,12 @@
+<!doctype html><html lang="en"><head><title>Toys</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="robots" content="noindex">
+<style>html,body{margin:0;height:100%;background:#bdbdbd}body{display:flex;gap:4vmin;align-items:center;justify-content:center;flex-wrap:wrap}
+a{display:block;width:26vmin;height:26vmin;min-width:140px;min-height:140px;background:#6b6b6b;border-radius:3vmin;-webkit-tap-highlight-color:transparent}
+a:nth-child(2){background:#4a4a4a}a:nth-child(3){background:#8c8c8c}</style></head><body>
+<a href="a/" aria-label="Toy A"></a><a href="b/" aria-label="Toy B"></a><a href="c/" aria-label="Toy C"></a>
+<script>/* ?o=bca reorders the tiles for counterbalancing */const o=new URLSearchParams(location.search).get('o');if(o){const m={};document.querySelectorAll('a').forEach(a=>m[a.getAttribute('href')[0]]=a);[...o].forEach(k=>m[k]&&document.body.appendChild(m[k]));}</script>
+</body></html>

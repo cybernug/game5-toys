@@ -1,0 +1,384 @@
+<!doctype html><html lang="en"><head>
+<title>Siren Drop Toy</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="robots" content="noindex">
+<style>
+  :root { --bg: #bdbdbd; color-scheme: light; }
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: var(--bg); touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; overscroll-behavior: none; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  #bb-root { position: fixed; inset: 0; background: var(--bg); }
+</style>
+</head><body>
+<div id="bb-root"><canvas id="cv"></canvas></div>
+<script>document.body.dataset.toy='a';
+// Game 5 grey toys: shared core. Canvas, clock, input, audio helpers, shake, local telemetry, harness hooks.
+// A toy file assigns T.toy = { init(), update(dt), draw(cx), down(x,y,id), move(x,y,id,dx,dy), up(x,y,id,held,dist), script?(sim) }.
+const T = (() => {
+  const params = new URLSearchParams(location.search);
+  const HARNESS = params.get('harness') === '1';
+  const cv = document.getElementById('cv');
+  const cx = cv.getContext('2d');
+  const errors = [];
+  const logEl = document.createElement('pre'); logEl.id = 'bb-log';
+  logEl.style.cssText = 'position:fixed;left:0;top:0;margin:0;font:10px monospace;color:#000;opacity:' + (HARNESS ? '0.01' : '0') + ';pointer-events:none;max-width:100%;white-space:pre-wrap';
+  document.body.appendChild(logEl);
+  const logLine = s => { logEl.textContent += s + '\n'; };
+  window.addEventListener('error', e => { errors.push(String(e.message || e)); logLine('ERROR ' + (e.message || e)); });
+  window.addEventListener('unhandledrejection', e => { errors.push(String(e.reason)); logLine('REJECTION ' + e.reason); });
+
+  // seeded random (mulberry32) so harness runs repeat
+  let seed = (Number(params.get('seed')) || (Date.now() & 0xffffffff)) >>> 0;
+  const rand = () => { seed = (seed + 0x6D2B79F5) >>> 0; let t = seed; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+
+  const T = { W: 0, H: 0, cx, now: 0, dt: 0, toy: null, errors, logLine, HARNESS, params,
+    rand, rr: (a, b) => a + (b - a) * rand(), pick: arr => arr[Math.floor(rand() * arr.length)],
+    clamp: (v, a, b) => Math.max(a, Math.min(b, v)), lerp: (a, b, t) => a + (b - a) * t,
+    GREYS: ['#2b2b2b', '#4a4a4a', '#6b6b6b', '#8c8c8c', '#adadad', '#cfcfcf', '#efefef'], BG: '#bdbdbd' };
+
+  let dpr = 1;
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    T.W = window.innerWidth; T.H = window.innerHeight;
+    cv.width = Math.round(T.W * dpr); cv.height = Math.round(T.H * dpr);
+    if (T.toy && T.toy.resize) T.toy.resize();
+  }
+  window.addEventListener('resize', resize);
+  window.addEventListener('orientationchange', () => setTimeout(resize, 120));
+
+  // ---- screen shake (decays by itself) ----
+  let shakeAmt = 0;
+  T.shake = a => { shakeAmt = Math.min(60, Math.max(shakeAmt, a)); };
+
+  // ---- audio: one context, limiter on the master, small helpers. Toys may also use T.audio.ctx directly, connecting to T.audio.out. ----
+  const A = T.audio = { ctx: null, out: null, t: () => (A.ctx ? A.ctx.currentTime : 0) };
+  function unlock() {
+    if (A.ctx) { if (A.ctx.state !== 'running') A.ctx.resume(); return; }
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+      const ctx = new AC({ latencyHint: 'interactive' }); A.ctx = ctx;
+      const lim = ctx.createDynamicsCompressor(); lim.threshold.value = -10; lim.knee.value = 6; lim.ratio.value = 16; lim.attack.value = 0.002; lim.release.value = 0.12;
+      const g = ctx.createGain(); g.gain.value = 0.7; g.connect(lim); lim.connect(ctx.destination); A.out = g;
+      if (ctx.state !== 'running') ctx.resume();
+      try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) {}
+      try { const a = document.createElement('audio'); a.loop = true; a.setAttribute('playsinline', '');
+        a.src = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA='; a.volume = 0.01; const p = a.play(); if (p && p.catch) p.catch(() => {}); } catch (e) {}
+      if (T.toy && T.toy.audioReady) T.toy.audioReady();
+    } catch (e) { errors.push('audio: ' + e); }
+  }
+  let noiseBuf = null;
+  const S = T.snd = {
+    // tone: o = { f, f2 (slide target), type, dur, vol, delay, attack }
+    tone(o) { if (!A.ctx) return null; const c = A.ctx, t0 = c.currentTime + (o.delay || 0), d = o.dur || 0.2;
+      const osc = c.createOscillator(), g = c.createGain(); osc.type = o.type || 'sine';
+      osc.frequency.setValueAtTime(Math.max(1, o.f), t0); if (o.f2) osc.frequency.exponentialRampToValueAtTime(Math.max(1, o.f2), t0 + d);
+      g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(o.vol || 0.3, t0 + (o.attack || 0.005)); g.gain.exponentialRampToValueAtTime(0.0001, t0 + d);
+      osc.connect(g); g.connect(A.out); osc.start(t0); osc.stop(t0 + d + 0.05); return osc; },
+    // noise: o = { dur, vol, lp (lowpass Hz), hp, delay }
+    noise(o) { if (!A.ctx) return; const c = A.ctx, t0 = c.currentTime + (o.delay || 0), d = o.dur || 0.2;
+      if (!noiseBuf) { noiseBuf = c.createBuffer(1, c.sampleRate, c.sampleRate); const ch = noiseBuf.getChannelData(0); for (let i = 0; i < ch.length; i++) ch[i] = Math.random() * 2 - 1; }
+      const src = c.createBufferSource(); src.buffer = noiseBuf; src.loop = true; const g = c.createGain(); let node = src;
+      if (o.lp) { const f = c.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = o.lp; node.connect(f); node = f; }
+      if (o.hp) { const f = c.createBiquadFilter(); f.type = 'highpass'; f.frequency.value = o.hp; node.connect(f); node = f; }
+      g.gain.setValueAtTime(o.vol || 0.3, t0); g.gain.exponentialRampToValueAtTime(0.0001, t0 + d); node.connect(g); g.connect(A.out); src.start(t0); src.stop(t0 + d + 0.05); },
+    thud(vol = 0.6, f = 110) { S.tone({ f, f2: 38, dur: 0.28, vol }); S.noise({ dur: 0.12, vol: vol * 0.5, lp: 900 }); },
+    crash(vol = 0.5) { S.noise({ dur: 0.5, vol, lp: 3500 }); S.tone({ f: 70, f2: 30, dur: 0.45, vol: vol * 0.9 }); },
+    clunk(vol = 0.3, f = 260) { S.tone({ f, f2: f * 0.6, dur: 0.07, vol, type: 'triangle' }); S.noise({ dur: 0.04, vol: vol * 0.6, lp: 2500 }); },
+    groan(vol = 0.4) { S.tone({ f: 85, f2: 48, dur: 0.7, vol, type: 'sawtooth', attack: 0.08 }); S.tone({ f: 127, f2: 70, dur: 0.6, vol: vol * 0.4, type: 'square', attack: 0.1 }); },
+  };
+
+  // ---- telemetry: local only, never leaves the device. ?stats=1 shows it. ----
+  const KEY = 'g5toy-' + (document.body.dataset.toy || 'x');
+  const sess = { start: Date.now(), secs: 0, lastInput: 0, counts: {} };
+  T.count = (name, n = 1) => { sess.counts[name] = (sess.counts[name] || 0) + n; };
+  function saveSess() { try { const all = JSON.parse(localStorage.getItem(KEY) || '[]'); if (!all.length || all[all.length - 1].start !== sess.start) all.push(sess); else all[all.length - 1] = sess; localStorage.setItem(KEY, JSON.stringify(all.slice(-40))); } catch (e) {} }
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') saveSess(); });
+  window.addEventListener('pagehide', saveSess);
+  T.stats = () => { let all = []; try { all = JSON.parse(localStorage.getItem(KEY) || '[]'); } catch (e) {} return all; };
+
+  // ---- input: every pointer is a finger; first response happens inside the event handler ----
+  const ptrs = new Map();
+  const pos = e => { const r = cv.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+  function down(e) { e.preventDefault(); unlock(); const [x, y] = pos(e); ptrs.set(e.pointerId, { x, y, x0: x, y0: y, t0: T.now, dist: 0 }); sess.lastInput = T.now; T.count('down');
+    try { cv.setPointerCapture(e.pointerId); } catch (err) {} if (T.toy && T.toy.down) T.toy.down(x, y, e.pointerId); }
+  function move(e) { const p = ptrs.get(e.pointerId); if (!p) return; e.preventDefault(); const [x, y] = pos(e); const dx = x - p.x, dy = y - p.y; p.dist += Math.hypot(dx, dy); p.x = x; p.y = y; sess.lastInput = T.now;
+    if (T.toy && T.toy.move) T.toy.move(x, y, e.pointerId, dx, dy); }
+  function up(e) { const p = ptrs.get(e.pointerId); if (!p) return; e.preventDefault(); ptrs.delete(e.pointerId); const [x, y] = pos(e);
+    if (T.toy && T.toy.up) T.toy.up(x, y, e.pointerId, T.now - p.t0, p.dist); }
+  const opts = { passive: false };
+  cv.addEventListener('pointerdown', down, opts); cv.addEventListener('pointermove', move, opts);
+  cv.addEventListener('pointerup', up, opts); cv.addEventListener('pointercancel', up, opts);
+  cv.addEventListener('contextmenu', e => e.preventDefault());
+  for (const ev of ['touchstart', 'touchmove', 'gesturestart', 'dblclick']) document.addEventListener(ev, e => e.preventDefault(), opts);
+  T.pointers = ptrs;
+
+  // ---- simulated input for the harness: calls the toy's handlers directly, in real time ----
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  let simId = 1000;
+  T.sim = { sleep,
+    async tap(x, y, ms = 40) { const id = simId++; const t0 = T.now; T.count('down'); T.toy.down && T.toy.down(x, y, id); await sleep(ms); T.toy.up && T.toy.up(x, y, id, T.now - t0, 0); },
+    async hold(x, y, ms) { return T.sim.tap(x, y, ms); },
+    async swipe(x1, y1, x2, y2, ms = 120) { const id = simId++; const t0 = T.now; T.count('down'); T.toy.down && T.toy.down(x1, y1, id); const n = 8; let px = x1, py = y1, dist = 0;
+      for (let i = 1; i <= n; i++) { await sleep(ms / n); const x = x1 + (x2 - x1) * i / n, y = y1 + (y2 - y1) * i / n; dist += Math.hypot(x - px, y - py); T.toy.move && T.toy.move(x, y, id, x - px, y - py); px = x; py = y; }
+      T.toy.up && T.toy.up(x2, y2, id, T.now - t0, dist); } };
+
+  // ---- main loop ----
+  let last = 0, started = false, frames = 0;
+  function frame(ms) {
+    const t = ms / 1000; T.dt = Math.min(1 / 30, last ? t - last : 1 / 60); last = t; T.now += T.dt; sess.secs = Math.round(T.now); frames++;
+    if (T.toy) { T.toy.update && T.toy.update(T.dt);
+      cx.setTransform(dpr, 0, 0, dpr, 0, 0); cx.fillStyle = T.BG; cx.fillRect(0, 0, T.W, T.H);
+      cx.save(); if (shakeAmt > 0.3) { cx.translate((Math.random() - 0.5) * shakeAmt, (Math.random() - 0.5) * shakeAmt); shakeAmt *= Math.pow(0.002, T.dt); } else shakeAmt = 0;
+      T.toy.draw && T.toy.draw(cx); cx.restore();
+      if (params.get('stats') === '1') { cx.fillStyle = '#000'; cx.font = '12px monospace'; const all = T.stats(); cx.fillText('now ' + sess.secs + 's ' + JSON.stringify(sess.counts), 8, 16);
+        all.slice(-8).forEach((s, i) => cx.fillText(new Date(s.start).toLocaleString() + '  ' + s.secs + 's  ' + JSON.stringify(s.counts), 8, 34 + i * 16)); } }
+    if (frames % 300 === 0) saveSess();
+    requestAnimationFrame(frame);
+  }
+  T.start = () => { if (started) return; started = true; resize(); if (T.toy.init) T.toy.init(); requestAnimationFrame(frame);
+    if (HARNESS) { setTimeout(() => logLine('READY errors=' + errors.length + ' size=' + T.W + 'x' + T.H), 1200);
+      if (params.get('script') === '1' && T.toy.script) setTimeout(async () => { try { const note = await T.toy.script(T.sim); logLine('SCRIPT ok ' + (note || '') + ' counts=' + JSON.stringify(sess.counts) + ' errors=' + errors.length); } catch (e) { logLine('SCRIPT FAIL ' + e); } }, 600); } };
+  return T;
+})();
+
+// Toy A: "Siren and drop". One verb: HOLD AND RELEASE.
+// Hold = siren climbs, structure grows and sways. Release = 120 ms blink, then a kick + wobble-bass beat and the structure comes down.
+// Escalation is deliberately flat: only the length of the hold changes the size of the drop.
+(() => {
+  const G = T.GREYS, A = T.audio, S = T.snd, PI2 = Math.PI * 2, HALF = Math.PI / 2;
+  const BEAT = 60 / 140, CHARGE_S = 3.5, AUTO_S = 6, TAP_S = 0.25, FREEZE_S = 0.12;
+  const KINDS = ['tower', 'chimney', 'discs', 'arch', 'balls', 'pyramid'];
+  const START = { tower: 6, chimney: 5, discs: 3, arch: 8, balls: 11, pyramid: 3 };
+  const MAX = { tower: 22, chimney: 15, discs: 8, arch: 18, balls: 21, pyramid: 9 };
+  const KEEP = { tower: 2, chimney: 2, discs: 1, arch: 6, balls: 6, pyramid: 1 };
+  const SEMI = [0, 0, 3, 0, -2, 0, 3, 5], WOB = [2, 2, 3, 2, 4, 2, 3, 6];
+
+  let gy = 0, mH = 0, mW = 0, cx0 = 0, U = 1;
+  let st = null, debris = [];
+  const fingers = new Set();
+  let holding = false, holdT0 = 0, charge = 0, n0 = 0;
+  let frozenUntil = 0, pending = null;
+  let beat = null, beatEndT = -9;
+  const vis = { t0: -9, rate: 2, p: 0, len: BEAT };
+  let bag = [], lastKind = -1, forceKind = T.params.get('k');
+  let lfoPhase = 0, lastInput = 0, idleKick = -9, kick = 0, lastBounce = 0;
+  const seen = [];
+
+  function geom() { gy = T.H * 0.84; mH = T.H * 0.62; mW = T.W * 0.86; cx0 = T.W / 2; U = Math.min(T.H, T.W * 1.4) / 820; }
+
+  // ---- layouts: piece i of n, relative to (centre x, ground). sh 0 = block, 1 = round ----
+  function piece(kind, i, n) {
+    if (kind === 'tower') { const bh = mH / 11, bw = Math.min(bh * 1.7, mW / 2.4), row = i >> 1;
+      return { x: ((i & 1) - 0.5) * bw + ((row & 1) ? 1 : -1) * bw * 0.1, y: -(row + 0.5) * bh, w: bw * 0.95, h: bh * 0.93, sh: 0 }; }
+    if (kind === 'chimney') { const ph = mH / 15; return { x: 0, y: -(i + 0.5) * ph, w: ph * 1.3, h: ph * 0.94, sh: 0 }; }
+    if (kind === 'discs') { const r = mH / 16; return { x: 0, y: -(2 * i + 1) * r, w: 2 * r, h: 2 * r, sh: 1 }; }
+    if (kind === 'arch') { const lh = mH / 8, lw = lh * 0.9, span = Math.min(lh * 2.3, mW / 2 - lw), rows = Math.ceil((n - 4) / 2);
+      if (i < 4) { const dw = (2 * span + lw * 1.7) / 4; return { x: (i - 1.5) * dw, y: -(rows * lh + lh * 0.4), w: dw + 0.5, h: lh * 0.8, sh: 0 }; }
+      const j = i - 4; return { x: ((j & 1) ? 1 : -1) * span, y: -((j >> 1) + 0.5) * lh, w: lw, h: lh * 0.94, sh: 0 }; }
+    if (kind === 'balls') { const r = Math.min(mH / 10.66, mW / 12); let rem = i, row = 0, cnt = 6; while (rem >= cnt) { rem -= cnt; row++; cnt--; }
+      return { x: (rem - (cnt - 1) / 2) * 2 * r, y: -(r + row * 1.732 * r), w: 2 * r, h: 2 * r, sh: 1 }; }
+    const lh = mH / 9, bw = Math.min(mW, mH * 1.15); // pyramid
+    return { x: 0, y: -(i + 0.5) * lh, w: bw * (1 - i * 0.1), h: lh * 0.94, sh: 0 };
+  }
+  function riseOff() { if (!st || st.rise >= 1) return 0; const e = 1 - st.rise; return e * e * (mH + 60); }
+  // on-screen position of standing piece i (with sway, tremble, rise)
+  function ppos(i) { const p = piece(st.kind, i, st.n), hy = -p.y;
+    p.hy = hy; p.x = cx0 + p.x + st.sway * hy + st.jit[i * 2]; p.y = gy + p.y + st.jit[i * 2 + 1] + riseOff(); return p; }
+  const greyOf = i => ((i * 7 + 3) % 5 < 2 ? G[2] : G[0]);
+
+  function newStructure(fast) {
+    if (!bag.length) { bag = [0, 1, 2, 3, 4, 5]; for (let i = 5; i > 0; i--) { const j = Math.floor(T.rand() * (i + 1)); [bag[i], bag[j]] = [bag[j], bag[i]]; }
+      if (bag[bag.length - 1] === lastKind) bag.unshift(bag.pop()); }
+    let k = bag.pop();
+    if (forceKind !== null) { k = Math.abs(Number(forceKind) || 0) % 6; forceKind = null; bag = bag.filter(v => v !== k); }
+    lastKind = k; const kind = KINDS[k]; seen.push(kind);
+    st = { kind, n: START[kind], rise: 0, riseDur: fast ? 0.14 : 0.34, born: [], sway: 0, jit: new Float32Array(MAX[kind] * 2) };
+    for (const b of debris) b.sink = true;
+    S.thud(0.28, 80);
+  }
+
+  // ---- audio: the siren (persistent graph, gated) ----
+  let sir = null, bus = null;
+  function sirenBuild() { const c = A.ctx; if (!c || sir) return;
+    const o1 = c.createOscillator(), o2 = c.createOscillator(), sub = c.createOscillator(), lfo = c.createOscillator(), tl = c.createOscillator();
+    const d1 = c.createGain(), d2 = c.createGain(), g2 = c.createGain(), gs = c.createGain(), td = c.createGain(), trem = c.createGain(), g = c.createGain(), f = c.createBiquadFilter();
+    o1.type = 'sawtooth'; o2.type = 'sawtooth'; sub.type = 'sine'; lfo.type = 'triangle'; tl.type = 'square'; tl.frequency.value = 12;
+    f.type = 'lowpass'; f.Q.value = 3; g2.gain.value = 0.55; g.gain.value = 0; td.gain.value = 0; trem.gain.value = 1;
+    lfo.connect(d1); d1.connect(o1.frequency); lfo.connect(d2); d2.connect(o2.frequency);
+    o1.connect(f); o2.connect(g2); g2.connect(f); f.connect(trem); sub.connect(gs); gs.connect(trem);
+    tl.connect(td); td.connect(trem.gain); trem.connect(g); g.connect(A.out);
+    for (const o of [o1, o2, sub, lfo, tl]) o.start();
+    sir = { o1, o2, sub, lfo, d1, d2, gs, td, g, f };
+  }
+  const lfoRate = ch => 1.6 + 4.9 * ch;
+  function sirenSet(ch, instant) { if (!sir) return; const t = A.ctx.currentTime, f0 = 196 * Math.pow(2, 1.7 * ch);
+    const sp = (prm, v) => { if (instant) { prm.cancelScheduledValues(t); prm.setValueAtTime(v, t); } else prm.setTargetAtTime(v, t, 0.03); };
+    sp(sir.o1.frequency, f0); sp(sir.o2.frequency, f0 * 1.414); sp(sir.sub.frequency, 49 * Math.pow(2, ch)); sp(sir.lfo.frequency, lfoRate(ch));
+    sp(sir.d1.gain, f0 * 0.17); sp(sir.d2.gain, f0 * 1.414 * 0.17); sp(sir.f.frequency, 1500 + 2600 * ch); sp(sir.gs.gain, 0.6 + 0.5 * ch); sp(sir.td.gain, ch >= 1 ? 0.45 : 0);
+    if (instant) { sir.g.gain.cancelScheduledValues(t); sir.g.gain.setTargetAtTime(0.14, t, 0.008); } else sir.g.gain.setTargetAtTime(0.14 + 0.15 * ch, t, 0.05); }
+  function sirenOff() { if (!sir) return; const t = A.ctx.currentTime; sir.g.gain.cancelScheduledValues(t); sir.g.gain.setTargetAtTime(0, t, 0.006); }
+  function blip(ch) { S.tone({ f: 330 * (1 + ch), f2: 720 * (1 + ch), type: 'sawtooth', dur: 0.1, vol: 0.2 }); S.tone({ f: 75, f2: 48, dur: 0.13, vol: 0.45 }); }
+
+  // ---- audio: the drop ----
+  function kickSnd(p) { const c = A.ctx; if (!c) return; const t = c.currentTime, o = c.createOscillator(), g = c.createGain();
+    o.frequency.setValueAtTime(175, t); o.frequency.exponentialRampToValueAtTime(48, t + 0.08); o.frequency.exponentialRampToValueAtTime(30, t + 0.45);
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(1.1 * p, t + 0.004); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.48);
+    o.connect(g); g.connect(bus); o.start(t); o.stop(t + 0.5); S.noise({ dur: 0.03, vol: 0.35 * p, lp: 2800 }); }
+  function wubSnd(i, p, len, rate) { const c = A.ctx; if (!c) return; const t = c.currentTime, f = 43.65 * Math.pow(2, SEMI[i % 8] / 12);
+    const o1 = c.createOscillator(), o2 = c.createOscillator(), o3 = c.createOscillator(), lfo = c.createOscillator();
+    const g2 = c.createGain(), g3 = c.createGain(), lg = c.createGain(), flt = c.createBiquadFilter(), g = c.createGain();
+    o1.type = 'sawtooth'; o1.frequency.value = f; o2.type = 'square'; o2.frequency.value = f * 2; o3.type = 'sine'; o3.frequency.value = f;
+    g2.gain.value = 0.28; g3.gain.value = 0.9; flt.type = 'lowpass'; flt.Q.value = 7; flt.frequency.value = 430; lfo.frequency.value = rate; lg.gain.value = 330;
+    lfo.connect(lg); lg.connect(flt.frequency); o1.connect(flt); o2.connect(g2); g2.connect(flt); flt.connect(g); o3.connect(g3); g3.connect(g);
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.5 * p, t + 0.07); g.gain.setValueAtTime(0.5 * p, t + len * 0.8); g.gain.exponentialRampToValueAtTime(0.0001, t + len);
+    g.connect(bus); for (const o of [o1, o2, o3, lfo]) { o.start(t); o.stop(t + len + 0.05); } }
+  function newBus() { const c = A.ctx; if (!c) return; bus = c.createGain(); bus.connect(A.out); }
+  function duckBus() { if (bus && A.ctx) bus.gain.setTargetAtTime(0, A.ctx.currentTime, 0.015); }
+
+  // ---- debris ----
+  function addBody(b) { b.a = b.a || 0; b.ground = false; b.sink = false; debris.push(b); if (debris.length > 250) debris.splice(0, debris.length - 250); }
+  function launch(kind, p, i, m, lo, hi, dir) {
+    const b = { x: p.x, y: p.y, w: p.w, h: p.h, sh: p.sh, grey: greyOf(i), vx: 0, vy: 0, va: 0, rest: 0.2, fr: 0.02 }, hy = p.hy, mid = (lo + hi) / 2;
+    if (kind === 'tower') { let dx = p.x - cx0, dy = -(hy - mid); const len = Math.hypot(dx, dy) || 1, sp = (420 + T.rand() * 520) * U * m;
+      b.vx = dx / len * sp + T.rr(-80, 80) * U; b.vy = dy / len * sp - 380 * U * m; b.va = T.rr(-9, 9); }
+    else if (kind === 'chimney') { const w = 1.3 * m; b.rest = 0.12;
+      if (hy < mid) { b.vx = -dir * w * (hy - lo + p.h); b.va = -dir * 2.5; } else { b.vx = -dir * w * (mid - lo) + dir * 2 * w * (hy - mid); b.vy = -120 * U; b.va = dir * 3.5; } }
+    else if (kind === 'discs') { const s = (i & 1) ? 1 : -1; b.vx = s * dir * (320 + T.rand() * 420) * U * m; b.vy = -T.rr(80, 320) * U * m; b.roll = true; b.rest = 0.3; }
+    else if (kind === 'arch') { if (i < 4) { b.vy = 60 * U; b.flat = true; b.heavy = true; b.rest = 0.12; }
+      else { const s = p.x < cx0 ? -1 : 1; b.vx = s * (260 * U + hy * 1.4) * m; b.vy = -140 * U * m; b.va = s * T.rr(2, 5); } }
+    else if (kind === 'balls') { b.vx = T.rr(-300, 300) * U * m + (p.x - cx0) * 1.2; b.vy = -(850 + T.rand() * 850) * U * m; b.rest = 0.7; b.ball = true; }
+    else { const s = (i & 1) ? 1 : -1; b.vx = s * dir * (220 + 90 * i) * U * m; b.flat = true; b.rest = 0; b.fr = 0.06; }
+    addBody(b);
+  }
+  // bring down the top k pieces with power p (0..1)
+  function collapse(k, p, rubble) {
+    const n = st.n, kind = st.kind, m = 0.55 + 0.75 * p, dir = T.rand() < 0.5 ? -1 : 1, ps = []; let lo = 1e9, hi = 0;
+    for (let i = n - k; i < n; i++) { const q = ppos(i); q.i = i; ps.push(q); lo = Math.min(lo, q.hy - q.h / 2); hi = Math.max(hi, q.hy + q.h / 2); }
+    for (const q of ps) launch(kind, q, q.i, m, lo, hi, dir);
+    for (let j = 0; j < rubble; j++) { const s = T.rr(6, 13) * U; addBody({ x: cx0 + T.rr(-60, 60) * U, y: gy - T.rr(lo, hi), w: s, h: s, sh: 0, grey: G[3],
+      vx: T.rr(-700, 700) * U * m, vy: -T.rr(200, 1100) * U * m, va: T.rr(-12, 12), rest: 0.35, fr: 0.02 }); }
+    st.n = n - k; if (st.n === 0) T.count('round');
+  }
+  const extOf = b => (b.sh ? b.w / 2 : b.flat ? b.h / 2 : (Math.abs(Math.sin(b.a)) * b.w + Math.abs(Math.cos(b.a)) * b.h) / 2);
+  function stepDebris(dt) { const grav = 2600 * U;
+    for (let i = debris.length - 1; i >= 0; i--) { const b = debris[i];
+      if (b.sink) { b.y += 900 * U * dt; if (b.y - b.w - b.h > T.H) debris.splice(i, 1); continue; }
+      b.vy += grav * dt; b.x += b.vx * dt; b.y += b.vy * dt; b.a += b.va * dt; b.ground = false;
+      const ext = extOf(b);
+      if (b.y + ext >= gy) { b.y = gy - ext;
+        if (b.heavy && !b.hit) { b.hit = true; S.thud(0.5, 90); T.shake(9); }
+        if (b.vy > 150 * U) { b.vy = -b.vy * b.rest; if (b.ball && T.now - lastBounce > 0.06) { lastBounce = T.now; S.clunk(0.12, 150); } } else { b.vy = 0; b.ground = true; }
+        if (b.roll) { b.va = b.vx / (b.w / 2); b.vx *= 1 - 0.15 * dt; }
+        else { b.vx *= Math.pow(b.fr, dt); b.va *= Math.pow(0.01, dt);
+          if (b.ground && !b.sh) { const tg = Math.round(b.a / HALF) * HALF; b.a += (tg - b.a) * Math.min(1, 10 * dt); } } }
+      if (b.x < -b.w - 60 || b.x > T.W + b.w + 60) debris.splice(i, 1); } }
+  const settled = () => debris.every(b => b.sink || b.roll || (b.ground && Math.abs(b.vx) < 40 * U));
+  function hopDebris(p) { for (const b of debris) { if (b.sink || b.y + extOf(b) < gy - 6 * U) continue;
+    b.vy = -T.rr(260, 520) * U * (0.5 + 0.7 * p) * (b.ball ? 1.4 : 1); if (!b.roll) b.vx += T.rr(-70, 70) * U; if (!b.flat && !b.roll && !b.sh) b.va = T.rr(-5, 5); } }
+
+  // ---- the verb ----
+  function startHold(keepBus) {
+    holding = true; holdT0 = T.now; charge = 0; beat = null; if (!keepBus) duckBus();
+    if (!st || st.n === 0) newStructure(true);
+    n0 = st.n; lfoPhase = 0; sirenBuild(); sirenSet(0, true);
+  }
+  function release() {
+    const held = T.now - holdT0; holding = false; sirenOff();
+    T.count(held >= 1 ? 'hold' : 'tap'); T.count('holdms', Math.round(held * 1000));
+    pending = { charge, held }; frozenUntil = T.now + FREEZE_S;
+  }
+  function fireBeat(i) { const b = beat, last = i === b.n - 1, first = i === 0;
+    const len = b.tap ? BEAT * 0.6 : last ? BEAT * 2.2 : BEAT * 0.98, rate = (b.tap ? 3 : WOB[i % 8]) / BEAT;
+    kickSnd(b.tap ? 0.5 : b.p); wubSnd(i, b.p, len, rate);
+    if (first && !b.tap) S.crash(0.5 * b.p); if (last && !first) S.crash(0.3 * b.p);
+    T.shake(first ? (b.tap ? 9 : 14 + 44 * b.p) : 5 + 22 * b.p);
+    if (!first) hopDebris(b.p);
+    kick = 1; vis.t0 = T.now; vis.rate = rate; vis.p = b.tap ? 0.45 : b.p; vis.len = len; }
+  function doDrop() {
+    const { charge: ch, held } = pending; pending = null;
+    const tap = held < TAP_S, p = tap ? 0.35 : 0.5 + 0.5 * ch;
+    let k = st.n;
+    if (tap) { k = Math.max(2, Math.ceil(st.n * 0.3)); if (st.kind === 'arch') k += k & 1; if (st.n - k < KEEP[st.kind]) k = st.n; }
+    newBus(); collapse(k, p, tap ? 2 : Math.round(6 + 16 * ch));
+    beat = { n: tap ? 1 : 4 + Math.round(ch * 4), i: 1, t0: T.now, p, tap }; fireBeat(0);
+  }
+
+  T.toy = {
+    init() { geom(); newStructure(false); },
+    resize() { geom(); },
+    down(x, y, id) {
+      lastInput = T.now; let forced = false;
+      if (pending) { doDrop(); forced = true; }
+      fingers.add(id); kick = 1;
+      if (!holding) startHold(forced);
+      blip(charge);
+    },
+    move() { lastInput = T.now; },
+    up(x, y, id) {
+      if (!fingers.delete(id)) return; lastInput = T.now;
+      if (fingers.size === 0 && holding) release();
+    },
+    update(dt) {
+      if (pending) { if (T.now < frozenUntil) return; doDrop(); } // the blink: everything frozen
+      if (holding) {
+        const held = T.now - holdT0; charge = Math.min(1, held / CHARGE_S); lastInput = T.now;
+        let tg = Math.min(MAX[st.kind], n0 + Math.floor(charge * (MAX[st.kind] - START[st.kind])));
+        if (st.kind === 'arch') tg = 4 + 2 * Math.floor((tg - 4) / 2);
+        while (st.n < tg) { st.born[st.n] = T.now; st.n++; S.clunk(0.13, 200 + 500 * charge); }
+        lfoPhase += dt * PI2 * lfoRate(charge); sirenSet(charge, false);
+        if (charge >= 1) T.shake(3 + 3 * Math.random());
+        if (held >= AUTO_S) { release(); fingers.clear(); return; }
+      }
+      while (beat && T.now >= beat.t0 + beat.i * BEAT) { if (beat.i >= beat.n) { beat = null; beatEndT = T.now; } else fireBeat(beat.i++); }
+      if (st.rise < 1) st.rise = Math.min(1, st.rise + dt / st.riseDur);
+      kick *= Math.pow(0.004, dt);
+      // sway + tremble
+      const idle = !holding && !beat && T.now - lastInput > 4;
+      if (idle && T.now - idleKick > 2.2) idleKick = T.now;
+      const it = T.now - idleKick;
+      st.sway = holding ? Math.sin(T.now * (5 + 9 * charge)) * (0.01 + 0.05 * charge) : (idle || it < 2 ? Math.sin(it * 9) * 0.04 * Math.exp(-it * 2.2) : 0);
+      const ja = (holding ? 1.2 + 4.5 * charge : 0) * U + 5 * kick * U;
+      for (let i = 0; i < st.n * 2; i++) st.jit[i] = ja > 0.2 ? (Math.random() - 0.5) * 2 * ja : 0;
+      stepDebris(dt);
+      if (st.n === 0 && !holding && !beat && (T.now > beatEndT + 1.5 || (T.now > beatEndT + 0.2 && settled()))) newStructure(false);
+    },
+    draw(c) {
+      // background pulses in grey: with the siren while held, with the wobble on each beat
+      let l = 189;
+      if (holding || pending) l += Math.sin(lfoPhase) * (14 + 30 * charge) - 26 * charge;
+      const bt = T.now - vis.t0;
+      if (bt < vis.len && !holding && !pending) { const env = Math.max(0, 1 - bt / vis.len);
+        l += Math.exp(-bt * 14) * 75 * vis.p - (Math.sin(bt * PI2 * vis.rate) * 26 + 20) * vis.p * env; }
+      l = Math.round(T.clamp(l, 70, 245)); c.fillStyle = 'rgb(' + l + ',' + l + ',' + l + ')'; c.fillRect(-80, -80, T.W + 160, T.H + 160);
+      c.lineWidth = Math.max(1, 1.5 * U); c.strokeStyle = G[1];
+      for (let i = 0; i < st.n; i++) { const p = ppos(i), age = T.now - (st.born[i] || -9), s = age < 0.1 ? 0.3 + 0.95 * (age / 0.1) : 1;
+        shape(c, p.x, p.y, p.w * s, p.h * s, p.sh, 0, greyOf(i), st.kind === 'discs'); }
+      for (const b of debris) shape(c, b.x, b.y, b.w, b.h, b.sh, b.a, b.grey, b.roll);
+      c.fillStyle = G[1]; c.fillRect(-80, gy, T.W + 160, T.H - gy + 80);
+    },
+    async script(sim) {
+      const x = T.W / 2, y = T.H / 2;
+      await sim.tap(x, y, 40); await sim.sleep(350);                 // tap: blip + one-beat drop, top knocked off
+      await sim.hold(x, y, 1300); await sim.sleep(900);              // hold: grow, then full drop
+      await sim.hold(x * 0.5, y, 2200); await sim.sleep(300);        // touch during the beat: new structure pops up and grows
+      for (let i = 0; i < 6; i++) { sim.tap(T.rr(40, T.W - 40), T.rr(40, T.H - 40), 40); await sim.sleep(125); } // mash at 8 a second
+      await Promise.all([sim.hold(x, y, 700), sim.sleep(100).then(() => sim.hold(x * 1.5, y, 300))]); // two fingers = one hold
+      await sim.sleep(2300);
+      return 'kinds=' + seen.join('>') + ' standing=' + st.n + ' debris=' + debris.length;
+    },
+  };
+
+  function shape(c, x, y, w, h, sh, a, grey, spoke) {
+    c.fillStyle = grey;
+    if (sh) { c.beginPath(); c.arc(x, y, w / 2, 0, PI2); c.fill(); c.stroke();
+      if (spoke) { const r = w / 2 * 0.8, ca = Math.cos(a) * r, sa = Math.sin(a) * r; c.beginPath(); c.moveTo(x - ca, y - sa); c.lineTo(x + ca, y + sa); c.moveTo(x + sa, y - ca); c.lineTo(x - sa, y + ca); c.stroke(); }
+      return; }
+    if (!a) { c.fillRect(x - w / 2, y - h / 2, w, h); c.strokeRect(x - w / 2, y - h / 2, w, h); return; }
+    c.save(); c.translate(x, y); c.rotate(a); c.fillRect(-w / 2, -h / 2, w, h); c.strokeRect(-w / 2, -h / 2, w, h); c.restore();
+  }
+})();
+
+T.start();</script>
+</body></html>
